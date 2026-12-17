@@ -1,4 +1,4 @@
-# Solana Hourly Strong-Trend Rotation
+# Solana Hourly Washout Dip Rotation
 
 [![make.fun](https://make.fun/badge/u-kestrel-forge-free-solana-hourly-cf30086b.svg)](https://make.fun/c/u-kestrel-forge-free-solana-hourly-cf30086b)
 [![rank](https://make.fun/badge/u-kestrel-forge-free-solana-hourly-cf30086b/emasinves0-commits/solana-hourly-strong-trend-cf30086b/rank.svg)](https://make.fun/c/u-kestrel-forge-free-solana-hourly-cf30086b)
@@ -12,20 +12,23 @@ buy-and-hold baseline, with guardrails of at least 8 trades and at most
 
 ## Strategy
 
-Every 8 bars, once 18 closes of history exist, each symbol is scored by
-its latest close against the average of its closes 12–17 bars ago — a
-smoothed ~14.5-hour momentum. Only symbols scoring above **+2%** are
-bought: weak positive momentum at this horizon is mostly noise, and
-paying fees and slippage to chase it bleeds more than it earns. The four
-strongest symbols above the hurdle are held at the 25% weight cap each;
-everything else is cash. A 3%-of-equity band stops the bot paying fees
-to trim or top up positions already close to target, while full entries
-and exits always trade. No fresh rotation opens after bar 66, where a
-position would pay two fees for almost no time in the market.
+Every 6 bars, once 12 closes of history exist, each symbol is scored by
+its latest close against the average of its closes 6–11 bars ago — a
+smoothed ~8.5-hour move. Only symbols scoring below **-2%** are bought:
+a smoothed drop that deep is capitulation, and hourly Solana pairs
+mean-revert out of washouts often enough to pay fees and slippage. The
+four deepest washouts are held at the 25% weight cap each; everything
+else is cash. A 3%-of-equity band stops the bot paying fees to trim or
+top up positions already close to target, while full entries and exits
+always trade. No fresh rotation opens after bar 66, where a position
+would pay two fees for almost no time in the market.
 
-Cash is a position: in a flat or falling window the bot mostly sits out
-instead of catching a falling universe, and it only commits capital when
-a trend has already proven itself. If a window offers no trend at all,
+This revision replaced a smoothed-momentum version after walk-forward
+replay showed momentum's rolling mean was negative at this horizon —
+by the time a 12–17h trend clears +2%, the move is mostly spent — while
+the mirror washout rule kept a positive mean across neighbouring
+windows, thresholds and rebalance periods. Cash is a position: in a
+flat window the bot mostly sits out, and if no washout ever appears,
 late micro round-trips ($25) in unheld symbols keep the minimum-trades
 guardrail met for a few cents of cost.
 
@@ -33,30 +36,29 @@ guardrail met for a few cents of cost.
 
 Kit `grade-local` on the 136-bar dev window:
 
-- Bot net PnL: **+136 USDC**, 12 trades, 2.0% max drawdown, guardrails met
+- Bot net PnL: **+195 USDC**, 14 trades, 4.2% max drawdown, guardrails met;
+  at 2x fees **+159 USDC**
+- Previous submitted version: **-12 USDC**, 12 trades, 1.1% drawdown
 - Buy-and-hold baseline: **-869 USDC**, 7 trades, 10.9% max drawdown
 
 Own simulator (harness fee 10 bps, slippage 5 bps, one-bar latency,
 25% cap) over the 65 rolling 72-hour sub-windows of the dev data — the
 horizon the final is scored on:
 
-- Beat buy-and-hold in **49 of 65** windows; median PnL **0** vs **-344**,
-  mean **-9** vs **-240**; worst drawdown 2.9%
-- The +2% hurdle was the decisive change: the same rotation with a 0%
-  hurdle beat buy-and-hold in only 36–44 windows with a far worse mean,
-  and the improvement held across neighbouring windows (12–17, 13–17,
-  11–17), hurdles (1.75–2.25%) and rebalance periods (6–12 bars)
-- Rejected after testing: initial equal-weight baskets (they import the
-  first 17 hours of a falling tape), early short-window entries,
-  volatility-adjusted scores, inverse-volatility and score-weighted
-  sizing, market-regime filters, and hysteresis holds — each was worse
-  on the rolling 72-hour windows
+- Beat buy-and-hold in **52 of 65** windows; median PnL **+8**, mean
+  **+47** (momentum version: median 0, mean -9, beat 49/65); worst
+  drawdown 4.1%
+- At doubled fees and slippage the rolling mean stayed positive
+  (**+18**, beat 50/65)
+- The improvement held across neighbouring lookbacks (4–9, 5–10, 6–11,
+  7–12), thresholds (-1.5% to -2.5%) and rebalance periods (6–8 bars);
+  hybrids adding a momentum sleeve were worse and were rejected
 
 Honest limit: the dev window is one mostly-falling 136-hour sample, so
-the rolling windows overlap heavily and favour cash-heavy rules. The
-hurdle is set at a round 2% — far above the ~0.3% round-trip cost —
-rather than at the sample's exact optimum, so the bot still commits
-fully (4 × 25%) when a real uptrend arrives.
+the rolling windows overlap heavily and favour cash-heavy dip rules.
+The threshold is set at a round -2% rather than the sample's exact
+optimum, and the final is scored on a fresh forward window this bot
+has never seen.
 
 ## Layout
 
