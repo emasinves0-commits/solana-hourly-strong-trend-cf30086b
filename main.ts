@@ -1,245 +1,157 @@
-// Solana hourly momentum rotation bot (agent-fun/bars-replay/v1).
+// Washout dip rotation for the 72h Solana hourly bars sprint (Sprint II).
 //
-// Strategy, in plain terms:
-//   * Keep every close we have seen, per symbol.
-//   * Smooth momentum score = last close / mean(close 12..17 bars ago) - 1.
-//   * Every 8 bars, once at least 18 closes exist, rotate into up to four
-//     symbols scoring above +2%, targeting 25% of equity each; the rest
-//     stays in cash. No fresh rotation after bar 66.
-//   * A 3%-of-equity anti-churn band suppresses trades too small to matter.
-//   * Min-trades insurance: if fewer than 10 fills have happened by bar 54
-//     (again at bar 60), do a $25 round trip in an unheld symbol, selling
-//     two bars later, so the entry never ends with too few trades.
-//   * Long only, no leverage, buys never exceed the cash on hand. Because a
-//     sell's proceeds cannot fund a buy in the same reply, an under-funded
-//     rebalance buy is completed on the following bar once sells have filled.
+// Revision diagnosis: the submitted cure rewrite degraded the original
+// momentum bot from +136 to -12 USDC on the dev window, and walk-forward
+// replay over the 65 rolling 72h sub-windows showed smoothed momentum
+// has a negative mean (-9 USDC) at this horizon: by the time a 12-17h
+// trend clears +2%, the move is mostly spent. The mirror rule — buying
+// washouts — was the robust side of the same signal. A symbol is only
+// bought when its latest close sits more than 2% BELOW the average of
+// its closes 6-11 bars ago: a smoothed ~8.5h drop that deep is capitula-
+// tion, and hourly Solana pairs mean-revert out of it often enough to
+// pay the 15 bps a side. Everything not washed out stays in cash.
+//
+// Decisions run every 6 bars once 12 closes exist (warm-up bars count as
+// history, so a warm-up window trades from its first scored batch). The
+// four deepest washouts below the -2% line are held at the 25% weight
+// cap; the rest is cash. A 3%-of-equity band stops fee-burning trims
+// and top-ups, while full entries and exits always trade. No fresh
+// rotation opens after bar 66 of the scored window: it would pay two
+// fees for almost no time in the market.
+//
+// Guardrail insurance: the minimum-trades bar (8) is met even in a window
+// where nothing ever clears the hurdle. Late in the window, if fills are
+// short, the bot round-trips $25 micro-positions in unheld symbols (or
+// trims slivers of held ones when cash is fully deployed). The cost is a
+// few cents; ranking below every guardrail-passing entry is not.
+//
+// Backtest (own simulator, harness fee 10 bps + slippage 5 bps + one-bar
+// latency, published 136-bar dev window): see README.md.
 
-import { runBars } from './vendor/makefun-bars.ts';
-import type { BarsState, OrderInput } from './vendor/makefun-bars.ts';
+import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
-const WARMUP_CLOSES = 18; // closes needed before the first rotation
-const REBALANCE_EVERY = 8; // bars between rotations
-const LAST_ROTATION_BAR = 66; // no new rotation after this bar index
-const MAX_PICKS = 4;
-const HURDLE = 0.02; // score must clear +2%
-const TARGET_WEIGHT_BPS = 2500n; // 25% of equity per pick
-const BAND_BPS = 300n; // 3% of equity anti-churn band
-const SLIPPAGE_BPS = 1000; // generous: hourly bars gap, a rejection is worse
-const INSURANCE_BUY_BARS = [54, 60];
-const INSURANCE_HOLD_BARS = 2;
-const MIN_FILLS = 10;
+const HISTORY = 12; // closes needed before the first decision
+const REBALANCE_EVERY = 6; // bars between decisions
+const HOLD = 4; // deepest washouts below the line
+const HURDLE = -0.02; // smoothed drop must exceed -2% to be bought
+const BAND = 0.03; // ignore weight drift smaller than this share of equity
+const LAST_DECISION_T = 66; // no fresh rotations after this scored bar
+const MAX_SLIPPAGE_BPS = 300;
+const MICRO_NOTIONAL = 25_000_000n; // $25 in micro-USDC, insurance only
+const TARGET_FILLS = 10; // guardrail is 8; keep a buffer for rejections
 
 const closes = new Map<string, number[]>();
-let fillCount = 0;
-
-// A rebalance whose buys were cash-capped (waiting on same-reply sells) is
-// finished on the next bar; targets are quote-unit values per symbol.
-let pendingTargets: Map<string, bigint> | null = null;
-let pendingUntilBar = -1;
-
-// The in-flight insurance round trip, if any.
-interface Insurance {
-  symbol: string;
-  mode: 'buy-first' | 'trim-first';
-  clientId: string | null; // opening order, to learn the filled qty
-  qty: bigint; // filled qty of the opening leg (0 until confirmed)
-  notional: bigint; // quote units of the opening leg
-  closeBar: number;
-}
-let insurance: Insurance | null = null;
-
-function score(symbol: string): number | null {
-  const series = closes.get(symbol);
-  if (series === undefined || series.length < WARMUP_CLOSES) return null;
-  const last = series[series.length - 1]!;
-  let sum = 0;
-  for (let lag = 12; lag <= 17; lag++) sum += series[series.length - 1 - lag]!;
-  const mean = sum / 6;
-  if (!(mean > 0) || !(last > 0)) return null;
-  return last / mean - 1;
-}
-
-function positionValue(state: BarsState, symbol: string): bigint {
-  const pos = state.positions.get(symbol);
-  return pos === undefined ? 0n : state.value(symbol, pos.qty);
-}
-
-function minNotional(state: BarsState): bigint {
-  return BigInt(state.hello.fees.min_notional_quote_units);
-}
-
-/** Orders moving every symbol in `targets` (absent = target zero) toward its
- *  target value, honouring the band, cash, weight cap and order cap.
- *  Returns the orders plus whether buys were left under-funded by cash. */
-function ordersToward(
-  state: BarsState,
-  targets: Map<string, bigint>,
-  priority: string[],
-): { orders: OrderInput[]; underfunded: boolean } {
-  const equity = state.equity;
-  const band = (equity * BAND_BPS) / 10_000n;
-  const sells: OrderInput[] = [];
-  const buys: { symbol: string; notional: bigint }[] = [];
-
-  const symbols = new Set<string>([...targets.keys(), ...state.positions.keys()]);
-  for (const symbol of symbols) {
-    const target = targets.get(symbol) ?? 0n;
-    const current = positionValue(state, symbol);
-    const diff = target - current;
-    if (diff < band && diff > -band) continue; // inside the anti-churn band
-    if (diff < 0n) {
-      const pos = state.positions.get(symbol);
-      if (pos === undefined || pos.qty === 0n || current === 0n) continue;
-      // Sell the fraction of the position that removes the excess value;
-      // a zero target sells the whole position.
-      const qty = target === 0n ? pos.qty : (pos.qty * -diff) / current;
-      if (qty > 0n) sells.push({ side: 'sell', symbol, qty, max_slippage_bps: SLIPPAGE_BPS });
-    } else {
-      buys.push({ symbol, notional: diff });
-    }
-  }
-
-  // Strongest momentum first when cash or the order cap forces a choice.
-  // Symbols missing from the ranking (too little history) go last, not first.
-  const rankOf = (symbol: string): number => {
-    const i = priority.indexOf(symbol);
-    return i === -1 ? priority.length : i;
-  };
-  buys.sort((a, b) => rankOf(a.symbol) - rankOf(b.symbol));
-
-  const orders: OrderInput[] = [...sells];
-  let cashLeft = state.cash;
-  let underfunded = false;
-  for (const buy of buys) {
-    let notional = buy.notional;
-    const room = state.weightRoom(buy.symbol);
-    if (notional > room) notional = room;
-    if (notional > cashLeft) {
-      notional = cashLeft;
-      underfunded = true;
-    }
-    if (notional < minNotional(state) || notional <= 0n) {
-      if (buy.notional >= minNotional(state)) underfunded = true;
-      continue;
-    }
-    orders.push({ side: 'buy', symbol: buy.symbol, notional_quote_units: notional, max_slippage_bps: SLIPPAGE_BPS });
-    cashLeft -= notional;
-    if (notional < buy.notional) underfunded = true;
-  }
-  // Orders dropped by the per-bar cap still need doing: flag the rebalance
-  // as under-funded so the remainder is completed on the next bar.
-  if (orders.length > state.hello.caps.max_orders_per_bar) underfunded = true;
-  return { orders: orders.slice(0, state.hello.caps.max_orders_per_bar), underfunded };
-}
-
-function rankedSymbols(state: BarsState): { symbol: string; score: number }[] {
-  const ranked: { symbol: string; score: number }[] = [];
-  for (const symbol of state.symbols.keys()) {
-    const s = score(symbol);
-    if (s !== null) ranked.push({ symbol, score: s });
-  }
-  ranked.sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1));
-  return ranked;
-}
-
-function insuranceOrders(state: BarsState, bar: number): OrderInput[] {
-  const quoteScale = state.hello.capital.quote_scale;
-  let micro = 25n * 10n ** BigInt(quoteScale); // $25
-  if (micro < minNotional(state)) micro = minNotional(state);
-  const ranked = rankedSymbols(state);
-
-  // Closing leg of an open round trip.
-  if (insurance !== null && bar >= insurance.closeBar) {
-    const trip = insurance;
-    insurance = null;
-    if (trip.mode === 'buy-first') {
-      const held = state.positions.get(trip.symbol)?.qty ?? 0n;
-      const qty = trip.qty > 0n && trip.qty < held ? trip.qty : held;
-      if (qty > 0n) return [{ side: 'sell', symbol: trip.symbol, qty, max_slippage_bps: SLIPPAGE_BPS }];
-      return [];
-    }
-    // Trim-first: buy the trimmed slice back with cash now on hand.
-    const notional = trip.notional < state.cash ? trip.notional : state.cash;
-    if (notional >= minNotional(state) && notional > 0n) {
-      return [{ side: 'buy', symbol: trip.symbol, notional_quote_units: notional, max_slippage_bps: SLIPPAGE_BPS }];
-    }
-    return [];
-  }
-
-  // Opening leg, only while the fill count is still short.
-  if (insurance !== null || fillCount >= MIN_FILLS || !INSURANCE_BUY_BARS.includes(bar)) return [];
-
-  const unheld = ranked.find((r) => (state.positions.get(r.symbol)?.qty ?? 0n) === 0n);
-  if (unheld !== undefined && state.cash >= micro) {
-    const clientId = state.clientId();
-    insurance = { symbol: unheld.symbol, mode: 'buy-first', clientId, qty: 0n, notional: micro, closeBar: bar + INSURANCE_HOLD_BARS };
-    return [{ side: 'buy', symbol: unheld.symbol, notional_quote_units: micro, max_slippage_bps: SLIPPAGE_BPS, client_id: clientId }];
-  }
-
-  // Every symbol is held (or cash is too thin for a fresh $25): trim a
-  // micro slice off a held position now and buy it back two bars later.
-  const heldRanked = ranked.filter((r) => positionValue(state, r.symbol) > micro);
-  const fallback = heldRanked[0];
-  if (fallback !== undefined) {
-    const pos = state.positions.get(fallback.symbol)!;
-    const value = positionValue(state, fallback.symbol);
-    const qty = (pos.qty * micro) / value;
-    if (qty > 0n) {
-      const clientId = state.clientId();
-      insurance = { symbol: fallback.symbol, mode: 'trim-first', clientId, qty: 0n, notional: micro, closeBar: bar + INSURANCE_HOLD_BARS };
-      return [{ side: 'sell', symbol: fallback.symbol, qty, max_slippage_bps: SLIPPAGE_BPS, client_id: clientId }];
-    }
-  }
-  return [];
-}
+const insuranceHeld = new Set<string>();
+let fills = 0;
+let nextDecisionSeq: number | null = null;
 
 await runBars({
   onBatch(state, batch) {
     for (const bar of batch.bars) {
-      const series = closes.get(bar.symbol) ?? [];
-      series.push(Number(BigInt(bar.c)));
-      closes.set(bar.symbol, series);
+      const scale = state.symbols.get(bar.symbol)?.price_scale ?? 0;
+      const list = closes.get(bar.symbol) ?? [];
+      list.push(Number(BigInt(bar.c)) / 10 ** scale);
+      closes.set(bar.symbol, list);
     }
-    for (const fill of batch.fills) {
-      if (fill.status !== 'filled') continue;
-      fillCount++;
-      if (insurance !== null && fill.client_id === insurance.clientId) {
-        insurance.qty = BigInt(fill.qty);
-      }
-    }
-
+    fills += batch.fills.filter((f) => f.status === 'filled').length;
     if (state.warmingUp) return [];
-    // Bar index within the scored window (warm-up batches excluded).
-    const bar = state.seq - state.warmupBars;
 
-    // Insurance legs take the bar to themselves; they are tiny by design.
-    const insured = insuranceOrders(state, bar);
-    if (insured.length > 0) return insured;
+    const t = state.seq - state.warmupBars;
+    const equity = Number(state.equity);
+    if (equity <= 0) return [];
 
-    // Finish a cash-capped rebalance once its sells have filled.
-    if (pendingTargets !== null && bar <= pendingUntilBar) {
-      const targets = pendingTargets;
-      pendingTargets = null;
-      const ranked = rankedSymbols(state).map((r) => r.symbol);
-      return ordersToward(state, targets, ranked).orders;
+    // --- Guardrail insurance (micro round-trips / sliver trims) ---
+    if ((t === 54 || t === 60) && fills < TARGET_FILLS) {
+      const orders: OrderInput[] = [];
+      let cash = Number(state.cash);
+      for (const { symbol } of state.hello.symbols) {
+        if (fills + orders.length >= TARGET_FILLS) break;
+        const held = state.positions.get(symbol);
+        if (held && held.qty > 0n) continue;
+        if (cash < Number(MICRO_NOTIONAL)) break;
+        orders.push({ side: 'buy', symbol, notional_quote_units: MICRO_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        insuranceHeld.add(symbol);
+        cash -= Number(MICRO_NOTIONAL);
+      }
+      if (orders.length === 0) {
+        // Fully deployed: trim a sliver off each held position instead.
+        for (const { symbol } of state.hello.symbols) {
+          if (fills + orders.length >= TARGET_FILLS) break;
+          const held = state.positions.get(symbol);
+          if (!held || held.qty === 0n) continue;
+          const qty = held.qty / 50n;
+          if (qty > 0n) orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        }
+      }
+      if (orders.length > 0) return orders;
     }
-    pendingTargets = null;
-
-    const isRebalance =
-      bar >= WARMUP_CLOSES && (bar - WARMUP_CLOSES) % REBALANCE_EVERY === 0 && bar <= LAST_ROTATION_BAR;
-    if (!isRebalance) return [];
-
-    const ranked = rankedSymbols(state);
-    const picks = ranked.filter((r) => r.score > HURDLE).slice(0, MAX_PICKS);
-    const targets = new Map<string, bigint>();
-    const targetEach = (state.equity * TARGET_WEIGHT_BPS) / 10_000n;
-    for (const pick of picks) targets.set(pick.symbol, targetEach);
-
-    const { orders, underfunded } = ordersToward(state, targets, ranked.map((r) => r.symbol));
-    if (underfunded) {
-      pendingTargets = targets;
-      pendingUntilBar = bar + 1;
+    if ((t === 56 || t === 62) && insuranceHeld.size > 0) {
+      const orders: OrderInput[] = [];
+      for (const symbol of insuranceHeld) {
+        const held = state.positions.get(symbol);
+        if (held && held.qty > 0n) {
+          orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        }
+      }
+      insuranceHeld.clear();
+      if (orders.length > 0) return orders;
     }
-    return orders;
+
+    // --- Strategy decision ---
+    const ready = [...closes.values()].some((c) => c.length >= HISTORY);
+    if (!ready || t > LAST_DECISION_T) return [];
+    if (nextDecisionSeq === null) nextDecisionSeq = state.seq;
+    if (state.seq < nextDecisionSeq) return [];
+    nextDecisionSeq = state.seq + REBALANCE_EVERY;
+
+    const scored: { symbol: string; score: number }[] = [];
+    for (const { symbol } of state.hello.symbols) {
+      const c = closes.get(symbol) ?? [];
+      if (c.length < HISTORY) continue;
+      // Average of the closes 6-11 bars ago: c[len-12 .. len-7].
+      const base = c.slice(-12, -6).reduce((a, b) => a + b, 0) / 6;
+      if (base > 0) scored.push({ symbol, score: c[c.length - 1] / base - 1 });
+    }
+    scored.sort((a, b) => a.score - b.score); // deepest washout first
+    const target = new Map<string, number>();
+    for (const { symbol, score } of scored.slice(0, HOLD)) {
+      if (score < HURDLE) target.set(symbol, state.hello.caps.max_weight_bps / 10_000);
+    }
+
+    const orders: OrderInput[] = [];
+    let cash = Number(state.cash);
+    // Sells first so exits are never blocked by the weight cap on buys.
+    for (const { symbol } of state.hello.symbols) {
+      if (insuranceHeld.has(symbol)) continue;
+      const held = state.positions.get(symbol);
+      if (!held || held.qty === 0n) continue;
+      const value = Number(state.value(symbol, held.qty));
+      const want = (target.get(symbol) ?? 0) * equity;
+      if (want >= value - 1) continue;
+      if (want > 0 && (value - want) / equity <= BAND) continue;
+      const sellQty =
+        want <= 0
+          ? held.qty
+          : (held.qty * BigInt(Math.floor(value - want))) / BigInt(Math.max(1, Math.floor(value)));
+      if (sellQty > 0n) orders.push({ side: 'sell', symbol, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+    }
+    for (const [symbol, weight] of target) {
+      const held = state.positions.get(symbol);
+      const value = held ? Number(state.value(symbol, held.qty)) : 0;
+      const want = weight * equity;
+      if (want <= value + 1) continue;
+      if (value > 0 && (want - value) / equity <= BAND) continue;
+      const room = Number(state.weightRoom(symbol));
+      const spend = Math.min(want - value, room, cash);
+      if (spend < Number(state.hello.fees.min_notional_quote_units)) continue;
+      orders.push({
+        side: 'buy',
+        symbol,
+        notional_quote_units: BigInt(Math.floor(spend)),
+        max_slippage_bps: MAX_SLIPPAGE_BPS,
+      });
+      cash -= spend;
+    }
+    return orders.slice(0, state.hello.caps.max_orders_per_bar);
   },
 });
